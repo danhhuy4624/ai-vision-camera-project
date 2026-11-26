@@ -22,10 +22,21 @@
 
     <main class="max-w-7xl mx-auto p-6 space-y-6">
         <!-- KPI Cards -->
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+            <!-- Live Person Count (highlighted) -->
+            <div class="bg-slate-900 border border-emerald-700/50 rounded-xl p-5 ring-1 ring-emerald-500/20">
+                <p class="text-xs uppercase tracking-wider text-emerald-400/80">Live Person Count</p>
+                <p id="stat-current" class="text-4xl font-bold text-emerald-400 mt-1 transition-all">0</p>
+                <p class="text-xs text-slate-500 mt-1">Currently in frame</p>
+            </div>
             <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
                 <p class="text-xs uppercase tracking-wider text-slate-400">Unique Persons Tracked</p>
-                <p id="stat-persons" class="text-3xl font-bold text-emerald-400 mt-1">0</p>
+                <p id="stat-persons" class="text-3xl font-bold text-cyan-400 mt-1">0</p>
+            </div>
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <p class="text-xs uppercase tracking-wider text-slate-400">Peak Persons</p>
+                <p id="stat-peak" class="text-3xl font-bold text-purple-400 mt-1">0</p>
+                <p class="text-xs text-slate-500 mt-1">Max in a single frame</p>
             </div>
             <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
                 <p class="text-xs uppercase tracking-wider text-slate-400">Total Detections Logged</p>
@@ -82,15 +93,40 @@
     </main>
 
     <script>
+        let prevCurrentPersons = -1;
+
         async function fetchDashboardData() {
             try {
                 const res = await fetch('/api/stats');
                 const data = await res.json();
 
+                // Update KPI cards
+                const currentEl = document.getElementById('stat-current');
+                currentEl.textContent = data.current_persons;
+
+                // Pulse animation when person count changes
+                if (data.current_persons !== prevCurrentPersons) {
+                    currentEl.classList.remove('scale-110');
+                    void currentEl.offsetWidth; // force reflow
+                    if (data.current_persons > 0) {
+                        currentEl.classList.add('scale-110');
+                    }
+                    prevCurrentPersons = data.current_persons;
+                }
+
+                // Color the live count: red when people detected, dimmed when empty
+                if (data.current_persons > 0) {
+                    currentEl.className = 'text-4xl font-bold text-emerald-400 mt-1 transition-all scale-110';
+                } else {
+                    currentEl.className = 'text-4xl font-bold text-slate-600 mt-1 transition-all';
+                }
+
                 document.getElementById('stat-persons').textContent = data.unique_persons;
+                document.getElementById('stat-peak').textContent = data.peak_persons;
                 document.getElementById('stat-total').textContent = data.total_detections;
                 document.getElementById('stat-alerts').textContent = data.alerts_sent;
 
+                // Activity log table
                 const tbody = document.getElementById('activity-body');
                 tbody.innerHTML = data.recent_logs.map(row => `
                     <tr class="hover:bg-slate-800/40">
@@ -101,6 +137,7 @@
                     </tr>
                 `).join('');
 
+                // Snapshot gallery
                 const grid = document.getElementById('snapshot-grid');
                 if (data.snapshots && data.snapshots.length > 0) {
                     grid.innerHTML = data.snapshots.map(file => `

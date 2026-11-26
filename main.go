@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,11 @@ var (
 	notifiedIDs = make(map[int32]bool)
 	emailMutex  sync.Mutex
 
+	// Real-time person counting state
+	currentPersonCount int
+	peakPersonCount    int
+	countMutex         sync.RWMutex
+
 	// Live video frame buffer for Web UI
 	latestFrame []byte
 	frameMutex  sync.RWMutex
@@ -49,8 +55,33 @@ type DashboardStats struct {
 	TotalDetections int               `json:"total_detections"`
 	UniquePersons   int               `json:"unique_persons"`
 	AlertsSent      int               `json:"alerts_sent"`
+	CurrentPersons  int               `json:"current_persons"`
+	PeakPersons     int               `json:"peak_persons"`
 	RecentLogs      []DetectionRecord `json:"recent_logs"`
 	Snapshots       []string          `json:"snapshots"`
+}
+
+// getEmailConfig reads email settings from environment variables with fallback defaults.
+// To override: set CAMERA_EMAIL_FROM, CAMERA_EMAIL_TO, CAMERA_EMAIL_PASSWORD, CAMERA_SMTP_HOST.
+func getEmailConfig() (from, to, password, smtpHost string, smtpPort int) {
+	from = os.Getenv("CAMERA_EMAIL_FROM")
+	to = os.Getenv("CAMERA_EMAIL_TO")
+	password = os.Getenv("CAMERA_EMAIL_PASSWORD")
+	smtpHost = os.Getenv("CAMERA_SMTP_HOST")
+	if from == "" {
+		from = "darkcookieman88@gmail.com"
+	}
+	if to == "" {
+		to = "nguyendanhhuy5@gmail.com"
+	}
+	if password == "" {
+		password = "osja shla nlep absj"
+	}
+	if smtpHost == "" {
+		smtpHost = "smtp.gmail.com"
+	}
+	smtpPort = 587
+	return
 }
 
 func initDB(dbPath string) (*sql.DB, error) {
@@ -74,54 +105,101 @@ func initDB(dbPath string) (*sql.DB, error) {
 	return db, err
 }
 
-func sendEmailAlert(className string, imageBytes []byte, timestamp int64, trackID int32, personCount int) {
+// sendPersonAlert sends a consolidated email when new person(s) are detected in a frame.
+// It reports the live person count, the new track IDs, and the cumulative unique total.
+func sendPersonAlert(imageBytes []byte, timestamp int64, personsInFrame int, totalUnique int, newTrackIDs []int32) {
 	t := time.UnixMilli(timestamp)
-	filename := fmt.Sprintf("alert_%d.jpg", timestamp)
+	readableTime := t.Format("January 02, 2006 at 03:04:05 PM")
 
+	filename := fmt.Sprintf("alert_%d.jpg", timestamp)
 	if err := os.WriteFile(filename, imageBytes, 0644); err != nil {
-		log.Printf("Failed to save image locally: %v", err)
+		log.Printf("Failed to save snapshot: %v", err)
 		return
 	}
 
-	fromEmail := "darkcookieman88@gmail.com"
-	toEmail := "nguyendanhhuy5@gmail.com"
-	appPassword := "osja shla nlep absj"
-	readableTime := t.Format("January 02, 2006 at 03:04:05 PM")
+	fromEmail, toEmail, appPassword, smtpHost, smtpPort := getEmailConfig()
 
-	var subject, body string
-	if personCount > 1 {
-		subject = fmt.Sprintf("Camera Alert: Another %s Detected (%d People in View)", className, personCount)
-		body = fmt.Sprintf(
-			"Your AI camera detected another %s appearance (Track ID #%d) on %s.\nThe current count of people on the webcam is %d. See the attached snapshot.",
-			className, trackID, readableTime, personCount,
-		)
-	} else {
-		subject = fmt.Sprintf("Camera Alert: %s (ID #%d) Detected", className, trackID)
-		body = fmt.Sprintf(
-			"Your AI camera detected a %s (Track ID #%d) on %s.\nThe current count of people on the webcam is 1. See the attached snapshot.",
-			className, trackID, readableTime,
-		)
+	// Build human-readable ID list
+	idStrs := make([]string, len(newTrackIDs))
+	for i, id := range newTrackIDs {
+		idStrs[i] = fmt.Sprintf("#%d", id)
 	}
+	idList := strings.Join(idStrs, ", ")
+
+	subject := fmt.Sprintf("Camera Alert: %d Person(s) in Frame — New ID(s): %s", personsInFrame, idList)
+	body := fmt.Sprintf(
+		"AI Vision Camera — Detection Alert\n"+
+			"====================================\n\n"+
+			"Event Time:                %s\n"+
+			"People Currently in Frame: %d\n"+
+			"New Person(s) Detected:    %d (Track IDs: %s)\n"+
+			"Total Unique People:       %d (this session)\n\n"+
+			"A snapshot of the detection event is attached.\n",
+		readableTime, personsInFrame, len(newTrackIDs), idList, totalUnique,
+	)
 
 	m := gomail.NewMessage()
 	m.SetHeader("From", fromEmail)
 	m.SetHeader("To", toEmail)
+	m.SetHeader("Subject", subject)
+	m.SetBody("text/plain", body)
+	m.Attach(filename)
 
+	d := gomail.NewDialer(smtpHost, smtpPort, fromEmail, appPassword)
+	if err := d.DialAndSend(m); err != nil {
+		log.Printf("Failed to send alert email: %v", err)
+		return
+	}
+	log.Printf("--> Alert email sent: %d person(s) in frame, new IDs %s, %d unique total",
+		personsInFrame, idList, totalUnique)
+}
+
+// sendPersonCountSummary sends a periodic summary report of all person detection activity.
+func sendPersonCountSummary(db *sql.DB) {
+	fromEmail, toEmail, appPassword, smtpHost, smtpPort := getEmailConfig()
+
+	var totalDetections int
+	var uniquePersons int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM detections`).Scan(&totalDetections)
+	_ = db.QueryRow(`SELECT COUNT(DISTINCT track_id) FROM detections WHERE class_name = 'person' AND track_id != -1`).Scan(&uniquePersons)
+
+	countMutex.RLock()
+	current := currentPersonCount
+	peak := peakPersonCount
+	countMutex.RUnlock()
+
+	emailMutex.Lock()
+	alerts := len(notifiedIDs)
+	emailMutex.Unlock()
+
+	now := time.Now().Format("January 02, 2006 at 03:04:05 PM")
+
+	subject := fmt.Sprintf("Camera Summary: %d Unique Person(s) Detected", uniquePersons)
+	body := fmt.Sprintf(
+		"AI Vision Camera — Periodic Summary Report\n"+
+			"=============================================\n\n"+
+			"Report Generated:          %s\n"+
+			"People Currently in Frame: %d\n"+
+			"Peak People (Session):     %d\n"+
+			"Total Unique People:       %d\n"+
+			"Total Detection Events:    %d\n"+
+			"Email Alerts Dispatched:   %d\n\n"+
+			"This is an automated summary from your AI vision camera system.\n",
+		now, current, peak, uniquePersons, totalDetections, alerts,
+	)
+
+	m := gomail.NewMessage()
+	m.SetHeader("From", fromEmail)
+	m.SetHeader("To", toEmail)
 	m.SetHeader("Subject", subject)
 	m.SetBody("text/plain", body)
 
-	m.Attach(filename)
-
-	m.SetHeader("Subject", fmt.Sprintf("Camera Alert: %s (ID #%d) Detected", className, trackID))
-	m.SetBody("text/plain", fmt.Sprintf("Your AI camera detected a %s (Track ID #%d) on %s.", className, trackID, readableTime))
-	m.Attach(filename)
-
-	d := gomail.NewDialer("smtp.gmail.com", 587, fromEmail, appPassword)
+	d := gomail.NewDialer(smtpHost, smtpPort, fromEmail, appPassword)
 	if err := d.DialAndSend(m); err != nil {
-		log.Printf("Failed to send email alert: %v", err)
+		log.Printf("Failed to send summary email: %v", err)
 		return
 	}
-	log.Printf("--> Email alert sent for ID #%d!", trackID)
+	log.Printf("--> Summary email sent: %d unique persons, %d total detections", uniquePersons, totalDetections)
 }
 
 func (s *server) SendFrame(ctx context.Context, req *pb.FrameData) (*pb.Response, error) {
@@ -132,48 +210,89 @@ func (s *server) SendFrame(ctx context.Context, req *pb.FrameData) (*pb.Response
 		frameMutex.Unlock()
 	}
 
+	// If no detections in this frame, reset live person count and return early
 	if len(req.Detections) == 0 {
-		return &pb.Response{Success: true, Message: "Frame updated"}, nil
+		countMutex.Lock()
+		currentPersonCount = 0
+		countMutex.Unlock()
+		return &pb.Response{Success: true, Message: "Frame received, no detections"}, nil
 	}
 
-	// 2. Insert detections into SQLite
-	stmt, err := s.db.Prepare(`
-		INSERT INTO detections (timestamp, class_name, confidence, x_min, y_min, x_max, y_max, track_id) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`)
-	if err == nil {
-		defer stmt.Close()
-		for _, det := range req.Detections {
-			_, _ = stmt.Exec(req.Timestamp, det.ClassName, det.Confidence, det.XMin, det.YMin, det.XMax, det.YMax, det.TrackId)
+	// 2. Insert detections into SQLite (batched in a transaction for performance)
+	tx, err := s.db.Begin()
+	if err != nil {
+		log.Printf("DB transaction error: %v", err)
+	} else {
+		stmt, err := tx.Prepare(`
+			INSERT INTO detections (timestamp, class_name, confidence, x_min, y_min, x_max, y_max, track_id) 
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			log.Printf("DB prepare error: %v", err)
+			tx.Rollback()
+		} else {
+			for _, det := range req.Detections {
+				if _, err := stmt.Exec(req.Timestamp, det.ClassName, det.Confidence,
+					det.XMin, det.YMin, det.XMax, det.YMax, det.TrackId); err != nil {
+					log.Printf("DB insert error: %v", err)
+				}
+			}
+			stmt.Close()
+			if err := tx.Commit(); err != nil {
+				log.Printf("DB commit error: %v", err)
+			}
 		}
 	}
+	log.Printf("Saved %d detections to SQLite.", len(req.Detections))
 
 	// 3. Count how many people are currently visible in this frame
-	currentPersonCount := 0
+	personsInFrame := 0
 	for _, det := range req.Detections {
 		if det.ClassName == "person" {
-			currentPersonCount++
+			personsInFrame++
 		}
 	}
 
-	// 4. Stateful ID Email Alert Trigger
+	// Update real-time person counting statistics
+	countMutex.Lock()
+	currentPersonCount = personsInFrame
+	if personsInFrame > peakPersonCount {
+		peakPersonCount = personsInFrame
+		log.Printf("New peak person count: %d", peakPersonCount)
+	}
+	countMutex.Unlock()
+
+	if personsInFrame > 0 {
+		log.Printf("People count: %d person(s) in frame", personsInFrame)
+	}
+
+	// 4. Collect new (never-before-seen) person track IDs in this frame
+	emailMutex.Lock()
+	var newTrackIDs []int32
 	for _, det := range req.Detections {
 		if det.ClassName == "person" && det.TrackId != -1 {
-			emailMutex.Lock()
 			if !notifiedIDs[det.TrackId] {
 				notifiedIDs[det.TrackId] = true
-				emailMutex.Unlock()
-
-				if len(req.ImageData) > 0 {
-					go sendEmailAlert(det.ClassName, req.ImageData, req.Timestamp, det.TrackId, currentPersonCount)
-				}
-				break
+				newTrackIDs = append(newTrackIDs, det.TrackId)
 			}
-			emailMutex.Unlock()
+		}
+	}
+	totalUnique := len(notifiedIDs)
+	emailMutex.Unlock()
+
+	// 5. Send ONE consolidated alert email for all new persons in this frame
+	if len(newTrackIDs) > 0 {
+		log.Printf("Person detected! New IDs %v | In frame: %d | Unique total: %d. Triggering email...",
+			newTrackIDs, personsInFrame, totalUnique)
+		if len(req.ImageData) > 0 {
+			go sendPersonAlert(req.ImageData, req.Timestamp, personsInFrame, totalUnique, newTrackIDs)
 		}
 	}
 
-	return &pb.Response{Success: true, Message: "Processed"}, nil
+	return &pb.Response{
+		Success: true,
+		Message: fmt.Sprintf("OK: %d person(s) in frame, %d unique total", personsInFrame, totalUnique),
+	}, nil
 }
 
 // HTTP handler for live MJPEG video stream
@@ -208,6 +327,11 @@ func statsHandler(db *sql.DB) http.HandlerFunc {
 		stats.AlertsSent = len(notifiedIDs)
 		emailMutex.Unlock()
 
+		countMutex.RLock()
+		stats.CurrentPersons = currentPersonCount
+		stats.PeakPersons = peakPersonCount
+		countMutex.RUnlock()
+
 		rows, err := db.Query(`SELECT id, timestamp, class_name, confidence, track_id FROM detections ORDER BY id DESC LIMIT 25`)
 		if err == nil {
 			defer rows.Close()
@@ -220,7 +344,7 @@ func statsHandler(db *sql.DB) http.HandlerFunc {
 			}
 		}
 
-		// List saved alert snapshots
+		// List saved alert snapshots (most recent first, max 8)
 		files, _ := filepath.Glob("alert_*.jpg")
 		sort.Sort(sort.Reverse(sort.StringSlice(files)))
 		if len(files) > 8 {
@@ -238,6 +362,26 @@ func main() {
 		log.Fatalf("DB init failed: %v", err)
 	}
 	defer db.Close()
+	log.Println("SQLite database initialized successfully.")
+
+	// Start periodic summary email reporter (default: every 30 minutes, set CAMERA_SUMMARY_MINUTES=0 to disable)
+	summaryMinutes := 30
+	if envVal := os.Getenv("CAMERA_SUMMARY_MINUTES"); envVal != "" {
+		if v, err := strconv.Atoi(envVal); err == nil {
+			summaryMinutes = v
+		}
+	}
+	if summaryMinutes > 0 {
+		interval := time.Duration(summaryMinutes) * time.Minute
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for range ticker.C {
+				sendPersonCountSummary(db)
+			}
+		}()
+		log.Printf("Periodic summary email enabled (every %d minutes)", summaryMinutes)
+	}
 
 	// Start HTTP Web UI Server on :8080
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -247,8 +391,12 @@ func main() {
 	http.HandleFunc("/api/stats", statsHandler(db))
 	http.HandleFunc("/snapshots/", func(w http.ResponseWriter, r *http.Request) {
 		file := strings.TrimPrefix(r.URL.Path, "/snapshots/")
-		if strings.HasPrefix(file, "alert_") && strings.HasSuffix(file, ".jpg") {
-			http.ServeFile(w, r, file)
+		// Security: validate filename to prevent path traversal
+		base := filepath.Base(file)
+		if strings.HasPrefix(base, "alert_") && strings.HasSuffix(base, ".jpg") && base == file {
+			http.ServeFile(w, r, base)
+		} else {
+			http.NotFound(w, r)
 		}
 	})
 
